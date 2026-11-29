@@ -21,14 +21,12 @@ jobs:
       - run: |
           swiftc -O vc/probe.swift -o vc/probe
           for m in pitch distortion reverb delay eq limiter; do for c in 1 2; do ./vc/probe $m $c >/dev/null 2>&1 && echo "PROBE OK $m $c声道" || echo "PROBE FAIL $m $c声道"; done; done
-      - run: swiftc -O vc/main.swift vc/Effects.swift vc/AudioDSP.swift -o vc/run
-      - name: 单声道整链（App 录音就是单声道）
+      - run: swiftc -O vc/main.swift vc/Effects.swift vc/AudioDSP.swift -o vc/run && swiftc -O vc/main.swift vc/Effects.swift vc/fix/AudioDSP.swift -o vc/runfix
+      - name: 原版·单声道整链（App 录音就是单声道）
         continue-on-error: true
-        run: ./vc/run vc/in vc/out_mono > /dev/null 2>&1 && echo "MONO CHAIN OK" || echo "MONO CHAIN CRASH"
-      - run: |
-          mkdir -p vc/in2
-          for f in vc/in/*.wav; do afconvert -f WAVE -d LEF32@44100 -c 2 "$f" "vc/in2/$(basename $f)"; done
-          ./vc/run vc/in2 vc/out && ls vc/out | wc -l
+        run: ./vc/run vc/in vc/out_orig > /dev/null 2>&1 && echo "MONO CHAIN OK 原版" || echo "MONO CHAIN CRASH 原版"
+      - name: 修复版·单声道全部音效
+        run: rm -rf vc/out && ./vc/runfix vc/in vc/out && echo "MONO CHAIN OK 修复版" && ls vc/out | wc -l
       - uses: actions/upload-artifact@v4
         with:
           name: out
