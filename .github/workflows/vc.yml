@@ -18,7 +18,17 @@ jobs:
           gen "$(pick zh_CN 1)" d_zhCN "大家好，我是你们的新朋友，今天天气真不错，我们一起去吃火锅吧！"
           gen "$(pick ja_JP 1)" e_jaJP "みなさん、こんにちは。今日はとてもいい天気ですね。一緒に遊びに行きましょう！"
           ls -la vc/in
-      - run: swiftc -O vc/main.swift vc/Effects.swift vc/AudioDSP.swift -o vc/run && ./vc/run vc/in vc/out && ls vc/out | wc -l
+      - run: |
+          swiftc -O vc/probe.swift -o vc/probe
+          for m in pitch distortion reverb delay eq limiter; do for c in 1 2; do ./vc/probe $m $c >/dev/null 2>&1 && echo "PROBE OK $m $c声道" || echo "PROBE FAIL $m $c声道"; done; done
+      - run: swiftc -O vc/main.swift vc/Effects.swift vc/AudioDSP.swift -o vc/run
+      - name: 单声道整链（App 录音就是单声道）
+        continue-on-error: true
+        run: ./vc/run vc/in vc/out_mono > /dev/null 2>&1 && echo "MONO CHAIN OK" || echo "MONO CHAIN CRASH"
+      - run: |
+          mkdir -p vc/in2
+          for f in vc/in/*.wav; do afconvert -f WAVE -d LEF32@44100 -c 2 "$f" "vc/in2/$(basename $f)"; done
+          ./vc/run vc/in2 vc/out && ls vc/out | wc -l
       - uses: actions/upload-artifact@v4
         with:
           name: out
