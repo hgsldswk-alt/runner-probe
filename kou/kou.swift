@@ -35,6 +35,22 @@ func emit(_ src: CIImage, _ maskIn: CIImage, _ name: String) {
         let o = src.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: bg, kCIInputMaskImageKey: mask])
         save(o.cropped(to: ext), name + "_" + tag)
     }
+    // 11-30 用户放大卷发：「这不是很干净的感觉啊」——外圈发白＝遮罩虚边里混着原背景色。
+    // C 版：①收紧边缘 a'=clamp((a-0.3)/0.55)；②去背景色 F=(I-(1-a')·Bg)/a'，Bg 取挖掉人像后就近的背景色（遮罩加权小半径模糊）
+    let num8 = bgOnly.clampedToExtent().applyingGaussianBlur(sigma: 6).cropped(to: ext)
+    let den8 = inv.clampedToExtent().applyingGaussianBlur(sigma: 6).cropped(to: ext)
+    let localBg = den8.applyingFilter("CIDivideBlendMode", parameters: [kCIInputBackgroundImageKey: num8]).cropped(to: ext)
+    let k = CIColorKernel(source: """
+    kernel vec4 decon(__sample i, __sample bg, __sample m, __sample nb) {
+        float a = clamp((m.r - 0.3) / 0.55, 0.0, 1.0);
+        vec3 f = i.rgb;
+        if (a > 0.05 && a < 0.98) { f = clamp((i.rgb - (1.0 - a) * bg.rgb) / a, 0.0, 1.0); }
+        return vec4(mix(nb.rgb, f, a), 1.0);
+    }
+    """)!
+    for (bg, tag) in [(red, "Cred"), (white, "Cwhite"), (cleanBlur, "Cblur")] {
+        if let o = k.apply(extent: ext, arguments: [src, localBg, mask, bg]) { save(o, name + "_" + tag) }
+    }
 }
 
 let files = (try FileManager.default.contentsOfDirectory(atPath: inDir)).filter { $0.hasSuffix(".png") || $0.hasSuffix(".jpg") }.sorted()
