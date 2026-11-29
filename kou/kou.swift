@@ -23,7 +23,15 @@ func emit(_ src: CIImage, _ maskIn: CIImage, _ name: String) {
     let red = CIImage(color: CIColor(red: 0.85, green: 0.1, blue: 0.1)).cropped(to: ext)
     let white = CIImage(color: CIColor(red: 1, green: 1, blue: 1)).cropped(to: ext)
     let blurred = src.clampedToExtent().applyingGaussianBlur(sigma: 16).cropped(to: ext)
-    for (bg, tag) in [(red, "red"), (white, "white"), (blurred, "blur")] {
+    // 11-30：直接模糊原图，人像像素会渗进背景，头发外圈出亮光晕 → 遮罩加权模糊：先把人像挖掉（遮罩略放大 6px）只模糊背景，再除以模糊后的权重
+    let grown = mask.applyingFilter("CIMorphologyMaximum", parameters: ["inputRadius": 6]).cropped(to: ext)
+    let inv = grown.applyingFilter("CIColorInvert").cropped(to: ext)
+    let black = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: ext)
+    let bgOnly = black.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: src, kCIInputMaskImageKey: grown]).cropped(to: ext)
+    let num = bgOnly.clampedToExtent().applyingGaussianBlur(sigma: 16).cropped(to: ext)
+    let den = inv.clampedToExtent().applyingGaussianBlur(sigma: 16).cropped(to: ext)
+    let cleanBlur = den.applyingFilter("CIDivideBlendMode", parameters: [kCIInputBackgroundImageKey: num]).cropped(to: ext)
+    for (bg, tag) in [(red, "red"), (white, "white"), (blurred, "blur"), (cleanBlur, "blur2")] {
         let o = src.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: bg, kCIInputMaskImageKey: mask])
         save(o.cropped(to: ext), name + "_" + tag)
     }
