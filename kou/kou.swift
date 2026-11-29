@@ -1,0 +1,54 @@
+// 抠图样张：对 in/ 下每张图用苹果 Vision 两种方式抠人像，出 红底/白底/背景虚化 三种合成图到 out/。
+// A = VNGenerateForegroundInstanceMaskRequest（相册「长按抠主体」同款），B = VNGeneratePersonSegmentationRequest .accurate（人像分割）
+import Foundation
+import Vision
+import CoreImage
+
+let ctx = CIContext()
+let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+let inDir = CommandLine.arguments[1], outDir = CommandLine.arguments[2]
+try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+
+func save(_ img: CIImage, _ name: String) {
+    do { try ctx.writePNGRepresentation(of: img, to: URL(fileURLWithPath: outDir + "/" + name + ".png"), format: .RGBA8, colorSpace: cs) }
+    catch { print("保存失败", name, error) }
+}
+
+func emit(_ src: CIImage, _ maskIn: CIImage, _ name: String) {
+    let ext = src.extent
+    let mask = maskIn.transformed(by: CGAffineTransform(scaleX: ext.width / maskIn.extent.width, y: ext.height / maskIn.extent.height))
+    let red = CIImage(color: CIColor(red: 0.85, green: 0.1, blue: 0.1)).cropped(to: ext)
+    let white = CIImage(color: CIColor(red: 1, green: 1, blue: 1)).cropped(to: ext)
+    let blurred = src.clampedToExtent().applyingGaussianBlur(sigma: 16).cropped(to: ext)
+    for (bg, tag) in [(red, "red"), (white, "white"), (blurred, "blur")] {
+        let o = src.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: bg, kCIInputMaskImageKey: mask])
+        save(o.cropped(to: ext), name + "_" + tag)
+    }
+}
+
+let files = (try FileManager.default.contentsOfDirectory(atPath: inDir)).filter { $0.hasSuffix(".png") || $0.hasSuffix(".jpg") }.sorted()
+for f in files {
+    guard let src = CIImage(contentsOf: URL(fileURLWithPath: inDir + "/" + f)) else { print("读不了", f); continue }
+    let name = (f as NSString).deletingPathExtension
+    let handler = VNImageRequestHandler(ciImage: src)
+    let ra = VNGenerateForegroundInstanceMaskRequest()
+    do {
+        try handler.perform([ra])
+        if let obs = ra.results?.first {
+            let buf = try obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler)
+            emit(src, CIImage(cvPixelBuffer: buf), name + "_A")
+            print("A 完成", f, "主体数", obs.allInstances.count)
+        } else { print("A 没找到主体", f) }
+    } catch { print("A 出错", f, error) }
+    let rb = VNGeneratePersonSegmentationRequest()
+    rb.qualityLevel = .accurate
+    rb.outputPixelFormat = kCVPixelFormatType_OneComponent8
+    do {
+        try handler.perform([rb])
+        if let pb = rb.results?.first?.pixelBuffer {
+            emit(src, CIImage(cvPixelBuffer: pb), name + "_B")
+            print("B 完成", f)
+        } else { print("B 没结果", f) }
+    } catch { print("B 出错", f, error) }
+}
+print("KOU_DONE")
