@@ -1,0 +1,25 @@
+name: vc
+on: workflow_dispatch
+jobs:
+  vc:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers
+          mkdir -p vc/in vc/out
+          say -v '?' | grep -E "en_US|en_GB|zh_CN|ja_JP" | head -30
+          pick() { say -v '?' | grep "$1" | grep -v -E "Bad News|Bells|Boing|Bubbles|Cellos|Good News|Jester|Organ|Superstar|Trinoids|Whisper|Wobble|Zarvox|Bahh|Albert|Hysterical|Junior|Ralph" | sed -n "${2:-1}p" | sed -E 's/ +[a-z]{2}_[A-Z]{2}.*//' ; }
+          gen() { v="$1"; [ -z "$v" ] && return; say -v "$v" -o "vc/in/$2.aiff" "$3" && afconvert -f WAVE -d LEF32@44100 -c 1 "vc/in/$2.aiff" "vc/in/$2.wav" && rm "vc/in/$2.aiff" && echo "样本 $2 用 $v"; }
+          gen "$(pick en_US 1)" a_enUS "Hey guys, this is my new voice. Can you hear me clearly? Let's go to the beach this weekend!"
+          gen "$(say -v '?' | grep -q '^Fred ' && echo Fred || pick en_US 2)" b_enUS_male "Happy birthday buddy! I recorded this message just for you, call me back tonight."
+          gen "$(pick en_GB 1)" c_enGB "Good morning everyone, the meeting starts in five minutes, please don't be late."
+          gen "$(pick zh_CN 1)" d_zhCN "大家好，我是你们的新朋友，今天天气真不错，我们一起去吃火锅吧！"
+          gen "$(pick ja_JP 1)" e_jaJP "みなさん、こんにちは。今日はとてもいい天気ですね。一緒に遊びに行きましょう！"
+          ls -la vc/in
+      - run: swiftc -O vc/main.swift vc/Effects.swift vc/AudioDSP.swift -o vc/run && ./vc/run vc/in vc/out && ls vc/out | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: vc/out
