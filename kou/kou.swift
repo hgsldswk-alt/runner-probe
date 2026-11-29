@@ -9,8 +9,11 @@ let cs = CGColorSpace(name: CGColorSpace.sRGB)!
 let inDir = CommandLine.arguments[1], outDir = CommandLine.arguments[2]
 try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
+// 11-30：PNG 原尺寸结果包 36MB，本机下载反复断 → 缩到长边 800 存 JPG（约 4MB）
 func save(_ img: CIImage, _ name: String) {
-    do { try ctx.writePNGRepresentation(of: img, to: URL(fileURLWithPath: outDir + "/" + name + ".png"), format: .RGBA8, colorSpace: cs) }
+    let s = min(1.0, 800.0 / max(img.extent.width, img.extent.height))
+    let small = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+    do { try ctx.writeJPEGRepresentation(of: small, to: URL(fileURLWithPath: outDir + "/" + name + ".png"), colorSpace: cs, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85]) }
     catch { print("保存失败", name, error) }
 }
 
