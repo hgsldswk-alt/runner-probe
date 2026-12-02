@@ -1,5 +1,5 @@
-name: neural-vc-r2
-run-name: neural-vc-r2 ${{ inputs.request_id }}
+name: neural-vc-swift
+run-name: neural-vc-swift ${{ inputs.request_id }}
 on:
   workflow_dispatch:
     inputs:
@@ -8,28 +8,23 @@ on:
         type: string
       runner:
         type: choice
-        options: [macos-15, macos-26, ubuntu-24.04]
+        options: [macos-15]
         default: macos-15
       phase:
         type: choice
-        options: [compare, deployment, coreml-quality]
-        default: compare
+        options: [coreml-quality]
+        default: coreml-quality
 permissions:
   contents: read
 jobs:
-  compare:
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-        working-directory: neural-vc-r2
+  measure:
+    runs-on: macos-15
+    timeout-minutes: 35
     env:
       HF_HUB_DISABLE_XET: '1'
       HF_HUB_DOWNLOAD_TIMEOUT: '90'
       OMP_NUM_THREADS: '3'
       OPENBLAS_NUM_THREADS: '3'
-      PYTORCH_ENABLE_MPS_FALLBACK: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,48 +32,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          architecture: ${{ runner.os == 'macOS' && 'arm64' || 'x64' }}
-      - name: Install benchmark dependencies
+          architecture: arm64
+      - name: Install scoring dependencies
         run: |
           set -euo pipefail
           mkdir -p out
           {
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              sw_vers
-              test "$(uname -m)" = arm64
-              sysctl -n machdep.cpu.brand_string
-              python -m pip install --disable-pip-version-check torch==2.7.1 torchaudio==2.7.1 coremltools==8.3.0
-            else
-              python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.7.1 torchaudio==2.7.1
-            fi
-            python -m pip install --disable-pip-version-check numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 einops==0.8.1 pyworld==0.3.5 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 setuptools
+            sw_vers
+            test "$(uname -m)" = arm64
+            sysctl -n machdep.cpu.brand_string
+            xcodebuild -version
+            python -m pip install --disable-pip-version-check torch==2.7.1 numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 setuptools
             python -m pip install --disable-pip-version-check --no-deps resemblyzer==0.1.4
           } 2>&1 | tee out/setup.log
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/voice-r2-cache/test-clean.tar.gz
           key: neural-vc-librispeech-test-clean-32fa31d-v1
-      - name: Convert and score the same clips
-        env:
-          PHASE: ${{ inputs.phase }}
+      - name: Compile, render and score 12 pairs
         run: |
           set -euo pipefail
-          flags=(--skip-coreml)
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            if [[ "$PHASE" == deployment ]]; then
-              flags=(--deployment-only)
-            elif [[ "$PHASE" == coreml-quality ]]; then
-              flags=(--coreml-quality-only)
-            else
-              swiftc -O -target arm64-apple-macosx15.0 dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/swift_compile.log
-              flags=(--dsp "$RUNNER_TEMP/voice-dsp-v6")
-            fi
-          fi
-          python -u round2.py --cache "$RUNNER_TEMP/voice-r2-cache" --out out "${flags[@]}" 2>&1 | tee out/benchmark.log
+          python -I -u ci/voice_engine/measure.py --prototype ci/voice_engine/round2 --baseline ci/voice_engine/baseline.csv --cache "$RUNNER_TEMP/voice-r2-cache" --out out 2>&1 | tee out/benchmark.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: neural-vc-r2-evidence
-          path: neural-vc-r2/out/
-          compression-level: 6
+          name: neural-vc-swift-evidence
+          path: out/
           retention-days: 14
