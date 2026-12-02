@@ -2,6 +2,7 @@
 
 import shutil
 from time import perf_counter
+from unittest.mock import patch
 
 import numpy as np
 from scipy import signal
@@ -106,6 +107,12 @@ class ConverterGraph(torch.nn.Module):
         return self.decoder(converted, g=decoder_embedding)
 
 
+def exportable_gate(input_a, input_b, _channels):
+    # 两半各是原 WN 的 hidden_channels。避免把张量转成切片索引。
+    left, right = (input_a + input_b).chunk(2, dim=1)
+    return torch.tanh(left) * torch.sigmoid(right)
+
+
 def coreml_probe(baseline, source, target, out, work):
     """在同一台 Mac 上转模型、量化和测固定 10 秒图。"""
     import coremltools as ct
@@ -140,9 +147,13 @@ def coreml_probe(baseline, source, target, out, work):
         noise = torch.randn(1, baseline.network.enc_q.out_channels, source_spec.shape[-1])
         names = ("spectrogram", "source_embedding", "target_embedding", "noise")
         model = ConverterGraph(baseline.network).eval()
-        direct = model(source_spec, source_embedding, target_embedding, noise).cpu().numpy()[0, 0]
+        values = (source_spec, source_embedding, target_embedding, noise)
+        direct = model(*values).cpu().numpy()[0, 0]
         ref = export(speaker, (target_spec,), ("spectrogram",), reference_path)
-        converter = export(model, (source_spec, source_embedding, target_embedding, noise), names, converter_path)
+        with patch("openvoice.commons.fused_add_tanh_sigmoid_multiply", exportable_gate):
+            changed = model(*values).cpu().numpy()[0, 0]
+            np.testing.assert_allclose(changed, direct, rtol=1e-5, atol=1e-6)
+            converter = export(model, values, names, converter_path)
 
     src = ref.predict({"spectrogram": source_spec.numpy()})["output"]
     dst = ref.predict({"spectrogram": target_spec.numpy()})["output"]
