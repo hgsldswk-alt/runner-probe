@@ -13,9 +13,9 @@ on:
         options: [cpu, mps, auto]
         default: cpu
       model:
-        description: auto tries OpenVoice before kNN-VC
+        description: auto tries OpenVoice before FACodec V2
         type: choice
-        options: [auto, openvoice, knn-vc]
+        options: [auto, openvoice, facodec]
         default: auto
 permissions:
   contents: read
