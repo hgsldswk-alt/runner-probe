@@ -44,7 +44,7 @@ jobs:
       - name: Convert and score the same clips
         run: |
           set -euo pipefail
-          swiftc -O dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6"
+          swiftc -O -target arm64-apple-macosx15.0 dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/swift_compile.log
           python -u round2.py --cache "$RUNNER_TEMP/voice-r2-cache" --out out --dsp "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/benchmark.log
       - uses: actions/upload-artifact@v4
         if: always()
