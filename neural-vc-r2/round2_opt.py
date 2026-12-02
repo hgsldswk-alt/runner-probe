@@ -113,7 +113,7 @@ def exportable_gate(input_a, input_b, _channels):
     return torch.tanh(left) * torch.sigmoid(right)
 
 
-def coreml_probe(baseline, source, target, out, work):
+def coreml_probe(baseline, source, target, out, work, *, bundle=True):
     """在同一台 Mac 上转模型、量化和测固定 10 秒图。"""
     import coremltools as ct
 
@@ -164,7 +164,8 @@ def coreml_probe(baseline, source, target, out, work):
         start = perf_counter()
         converter.predict(values)
         times.append(perf_counter() - start)
-    shutil.make_archive(str(out / "prototype-coreml-int8"), "zip", tree)
+    if bundle:
+        shutil.make_archive(str(out / "prototype-coreml-int8"), "zip", tree)
     return {"compute_units": "CPU_AND_GPU", "minimum_ios": 17, "input_seconds": 10,
             "reference_package_bytes": package_size(reference_path), "converter_package_bytes": package_size(converter_path),
             "warm_converter_seconds": times,
