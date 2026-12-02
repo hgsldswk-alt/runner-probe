@@ -6,11 +6,15 @@ on:
       request_id:
         required: true
         type: string
+      runner:
+        type: choice
+        options: [macos-15, ubuntu-24.04]
+        default: macos-15
 permissions:
   contents: read
 jobs:
   compare:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     defaults:
       run:
@@ -29,23 +33,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          architecture: arm64
+          architecture: ${{ runner.os == 'macOS' && 'arm64' || 'x64' }}
       - name: Install benchmark dependencies
         run: |
           set -euo pipefail
           mkdir -p out
           {
-            sw_vers
-            test "$(uname -m)" = arm64
-            sysctl -n machdep.cpu.brand_string
-            python -m pip install --disable-pip-version-check torch==2.7.1 torchaudio==2.7.1 numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 einops==0.8.1 pyworld==0.3.5 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 coremltools==8.3.0 setuptools
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              sw_vers
+              test "$(uname -m)" = arm64
+              sysctl -n machdep.cpu.brand_string
+              python -m pip install --disable-pip-version-check torch==2.7.1 torchaudio==2.7.1 coremltools==8.3.0
+            else
+              python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.7.1 torchaudio==2.7.1
+            fi
+            python -m pip install --disable-pip-version-check numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 einops==0.8.1 pyworld==0.3.5 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 setuptools
             python -m pip install --disable-pip-version-check --no-deps resemblyzer==0.1.4
           } 2>&1 | tee out/setup.log
       - name: Convert and score the same clips
         run: |
           set -euo pipefail
-          swiftc -O -target arm64-apple-macosx15.0 dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/swift_compile.log
-          python -u round2.py --cache "$RUNNER_TEMP/voice-r2-cache" --out out --dsp "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/benchmark.log
+          flags=(--skip-coreml)
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            swiftc -O -target arm64-apple-macosx15.0 dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/swift_compile.log
+            flags=(--dsp "$RUNNER_TEMP/voice-dsp-v6")
+          fi
+          python -u round2.py --cache "$RUNNER_TEMP/voice-r2-cache" --out out "${flags[@]}" 2>&1 | tee out/benchmark.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
