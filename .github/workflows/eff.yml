@@ -6,7 +6,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: sw_vers && mkdir -p eff/bin && xcrun metal -c -fcikernel eff/k.metal -o eff/k.air && xcrun metallib -cikernel eff/k.air -o eff/bin/default.metallib && swiftc -O eff/src/*.swift -o eff/bin/eff && eff/bin/eff eff/in eff/out
+      - run: sw_vers && mkdir -p eff/bin && swiftc -O eff/src/*.swift -o eff/bin/eff && eff/bin/eff eff/in eff/out
       - uses: actions/upload-artifact@v4
         with:
           name: out
