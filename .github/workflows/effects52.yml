@@ -1,0 +1,72 @@
+name: effects52
+run-name: effects52 ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Client request identifier
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  render-and-measure:
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: effects52
+    env:
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_ETAG_TIMEOUT: '45'
+      HF_HUB_DOWNLOAD_TIMEOUT: '90'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: arm64
+      - name: Install scoring dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p out/samples
+          {
+            sw_vers
+            uname -m
+            swift --version
+            python -m pip install --disable-pip-version-check numpy==1.26.4 scipy==1.13.1 soundfile==0.13.1 \
+              pyloudnorm==0.1.1 praat-parselmouth==0.4.6 faster-whisper==1.2.1 \
+              ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3
+          } 2>&1 | tee out/setup.log
+      - name: Prepare samples and compile App audio source
+        run: |
+          set -euo pipefail
+          {
+            python -u effects52_samples.py --archive "$RUNNER_TEMP/test-clean.tar.gz" --out out/samples
+            shasum -a 256 -c source.sha256
+            swiftc -O -target "$(uname -m)-apple-macosx15.0" src/*.swift -o "$RUNNER_TEMP/effects52"
+            cp source.sha256 out/source.sha256
+          } 2>&1 | tee out/prepare.log
+      - name: Render each preset using App export code
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/effects52" out/samples out 2>&1 | tee out/render.log
+      - name: Measure exports and write the report
+        run: |
+          set -euo pipefail
+          python -u effects52_metrics.py --samples out/samples --out out --names effect_names.json \
+            --cache "$RUNNER_TEMP/effects52-whisper" 2>&1 | tee out/metrics.log
+      - name: Upload report and measurement evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: effects52-evidence
+          path: effects52/out/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: warn
