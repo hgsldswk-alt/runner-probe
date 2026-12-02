@@ -10,16 +10,8 @@ import os
 from pathlib import Path
 import platform
 import re
+from statistics import mean, median
 import unicodedata
-
-import av
-from faster_whisper import WhisperModel
-from huggingface_hub import snapshot_download
-import numpy as np
-import parselmouth
-import pyloudnorm
-from scipy.ndimage import uniform_filter1d
-from scipy.signal import resample_poly, welch
 
 
 MODELS = {"tiny.en": "Systran/faster-whisper-tiny.en", "base.en": "Systran/faster-whisper-base.en"}
@@ -32,7 +24,30 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def checked_aac_timing(priming, padding, valid, declared, decoded):
+    possible_lengths = {valid, valid + priming, valid + padding, valid + priming + padding}
+    if valid < 1 or priming < 0 or padding < 0 or declared not in possible_lengths or decoded not in possible_lengths:
+        raise ValueError("AAC iTunSMPB 的有效帧、预滚或尾补齐与实际文件不符")
+    return dict(playback_frames=valid, timing_basis="iTunSMPB", aac_priming_frames=priming,
+                aac_padding_frames=padding, container_frames=declared)
+
+
+def playback_timing(stream, metadata, decoded_frames):
+    rate = stream.codec_context.sample_rate
+    declared = round(stream.duration * stream.time_base * rate) if stream.duration is not None else None
+    tag = next((value for key, value in metadata.items() if key.lower() == "itunsmpb"), None)
+    if tag and stream.codec_context.name == "aac":
+        _, priming, padding, valid, *_ = tag.split()
+        priming, padding, valid = (int(value, 16) for value in (priming, padding, valid))
+        return checked_aac_timing(priming, padding, valid, declared, decoded_frames)
+    valid = min(decoded_frames, declared) if declared else decoded_frames
+    return dict(playback_frames=valid, timing_basis="decoded PCM", container_frames=declared)
+
+
 def decode(path):
+    import av
+    import numpy as np
+
     with av.open(str(path)) as container:
         stream = container.streams.audio[0]
         rate = stream.codec_context.sample_rate
@@ -43,17 +58,21 @@ def decode(path):
         if not parts:
             raise ValueError(f"解码无音频：{path.name}")
         audio = np.concatenate(parts, axis=1).T
-        duration_frames = round(stream.duration * stream.time_base * rate) if stream.duration is not None else None
-    # AAC 的最后一个解码帧可能带补齐。按文件声明的播放长度裁掉补齐，保留实际短缺。
+        timing = playback_timing(stream, container.metadata, len(audio))
+    # 保留声学扫描用的解码结果。时长单独按有效播放帧计算。
     decoded_frames = len(audio)
+    duration_frames = timing["container_frames"]
     if duration_frames is not None and 0 < duration_frames < decoded_frames:
         audio = audio[:duration_frames]
     if audio.shape[1] != channels or not np.isfinite(audio).all():
         raise ValueError(f"解码声道或数值异常：{path.name}")
-    return audio, rate, decoded_frames, duration_frames
+    return audio, rate, decoded_frames, timing
 
 
 def click_times(audio, rate):
+    import numpy as np
+    from scipy.ndimage import uniform_filter1d
+
     # 差分检出突发尖峰，比较同通道邻近背景，合并短脉冲的起落沿及多声道重复检测。
     difference = np.abs(np.diff(audio.astype(np.float64), axis=0))
     core = max(3, round(rate * 0.0005) | 1)
@@ -71,6 +90,11 @@ def click_times(audio, rate):
 
 
 def signal_metrics(audio, rate):
+    import numpy as np
+    import parselmouth
+    import pyloudnorm
+    from scipy.signal import welch
+
     loudness = float(pyloudnorm.Meter(rate).integrated_loudness(audio))
     frequencies, power = welch(audio, fs=rate, nperseg=min(2048, len(audio)), axis=0)
     hearing = (frequencies >= 20) & (frequencies <= 20000)
@@ -106,6 +130,9 @@ def edit_distance(reference, hypothesis):
 
 
 def speech_metrics(audio, rate, reference, models):
+    import numpy as np
+    from scipy.signal import resample_poly
+
     mono = audio.mean(axis=1)
     divisor = math.gcd(rate, 16000)
     mono = resample_poly(mono, 16000 // divisor, rate // divisor).astype(np.float32)
@@ -123,17 +150,17 @@ def speech_metrics(audio, rate, reference, models):
 
 
 def measure(path, reference, models):
-    audio, rate, decoded, declared = decode(path)
+    audio, rate, decoded, timing = decode(path)
     result = signal_metrics(audio, rate)
-    result.update(decoded_frames=decoded, declared_frames=declared, asr=speech_metrics(audio, rate, reference, models))
+    result.update(timing, decoded_frames=decoded, asr=speech_metrics(audio, rate, reference, models))
     return result
 
 
 def compare(row, ref):
     out = row["metrics"]
     row["delta_lu"] = out["lufs"] - ref["lufs"] if out["lufs"] is not None and ref["lufs"] is not None else None
-    row["duration_delta_ms"] = 1000 * (out["seconds"] - ref["seconds"])
-    row["target_error_frames"] = out["frames"] - round(row["requestedSeconds"] * out["rate"])
+    row["duration_delta_ms"] = 1000 * (out["playback_frames"] / out["rate"] - ref["playback_frames"] / ref["rate"])
+    row["target_error_frames"] = out["playback_frames"] - round(row["requestedSeconds"] * out["rate"])
 
 
 def aggregate(preset, rows):
@@ -162,7 +189,7 @@ def aggregate(preset, rows):
     duration = max(good, key=lambda row: abs(row["duration_delta_ms"]), default=None)
     if not speed and any(abs(row["duration_delta_ms"]) > 1000 / row["metrics"]["rate"] + 1e-9 for row in good):
         failures.append("时长误差")
-    if any(abs(row["target_error_frames"]) > 1 for row in good) and "时长误差" not in failures:
+    if not speed and any(abs(row["target_error_frames"]) > 1 for row in good) and "时长误差" not in failures:
         failures.append("时长误差")
     clicks = sum(x["clicks"] for x in signals) if signals else None
     if clicks:
@@ -174,8 +201,8 @@ def aggregate(preset, rows):
                 loudest_sample=loudest["sample"] if loudest else None,
                 duration_delta_ms=duration["duration_delta_ms"] if duration else None,
                 target_error_frames=max((abs(row["target_error_frames"]) for row in good), default=None),
-                speed=speed, clicks=clicks, hf_ratio=float(np.mean(high)) if high else None,
-                hnr_db=float(np.median(hnr)) if hnr else None, competitors="需真机录对手")
+                speed=speed, clicks=clicks, hf_ratio=mean(high) if high else None,
+                hnr_db=median(hnr) if hnr else None, competitors="需真机录对手")
 
 
 def tuning(row, clips):
@@ -226,7 +253,7 @@ def tuning(row, clips):
         time = offender["metrics"]["click_times_s"][0]
         setting = "先试 5–10 ms 参数平滑" if sound["wobble"] or sound["tremolo"] else "先查效果块衔接或做短交叉淡化"
         advice.append(f"检查 {offender['sample']} 的 {time:.3f} s 波形和原声，确认突变后{setting}")
-    return "；".join(advice)
+    return "。".join(advice)
 
 
 def mark(value, fmt):
@@ -252,7 +279,7 @@ def write_report(path, results, names):
         duration = mark(row["duration_delta_ms"], "+.3f") + " ms" if row["duration_delta_ms"] is not None else "—"
         if row["speed"]:
             target = row["target_error_frames"]
-            duration = f"变速 {row['preset']['rate']:.2f}×，目标帧差 {target}" if target is not None else "变速，未测得"
+            duration = f"变速 {row['preset']['rate']:.2f}×，豁免（目标帧差 {target}）" if target is not None else "变速，豁免"
         values = ["、".join(row["failures"]) or "—", f"{names.get(eid, eid)} (`{eid}`)", wer,
                   mark(row["clipped"], "d"), mark(row["delta_lu"], "+.2f"), duration,
                   mark(row["clicks"], "d"), mark(row["hf_ratio"], ".2%"), mark(row["hnr_db"], ".2f"),
@@ -272,32 +299,41 @@ def write_report(path, results, names):
         s = source[sample["id"]]
         wer = " / ".join(f"{item['wer']:.1%}" for item in s["asr"].values())
         lines.append(f"| `{sample['id']}` | `{sample['utterance']}` | {s['seconds']:.3f} s | {wer} | {s['lufs']:.2f} | {s['clicks']} |")
+    baseline = [f"`{sample}` 的 {name} 为 {asr['wer']:.1%}" for sample, value in source.items()
+                for name, asr in value["asr"].items() if asr["wer"] > WER_LIMIT]
+    if baseline:
+        lines += ["", "原声已超过 15% 的组合为" + "、".join(baseline) + "。这会影响对预设可懂度的归因。"]
     lines += ["", "- 字错率（WER）对原语料参考转录算词级编辑距离。表中为每模型的最差段（括号为按参考词数合并后的总体值）。"
               "Tiny.en 和 Base.en 的各段均需 ≤15%。原声基线保留。英语朗读样本共三段。"
               "[faster-whisper](https://github.com/SYSTRAN/faster-whisper)",
               "- 削波按浮点解码中 `abs(sample) ≥ 1` 的跨声道采样数，三段求和，目标 0。响度差为最差段的输出减输入，"
               "测 BS.1770 K 加权积分响度，保留文件声道（源单声道、导出立体声），单位 LU，数值等同 dB 差，绝对值目标 ≤1。"
               "[pyloudnorm](https://github.com/csteinmetz1/pyloudnorm)",
-              "- 时长按实际播放 PCM 帧，非变速效果显示三段中绝对值最大的差，容许 1 个输出采样帧舍入。"
-              "凡 App 的 `rate ≠ 1` 均标为变速，跳过前后等长判定，仍检查相对 App 渲染目标的帧差（≤1 帧）。",
+              "- AAC 播放时长按 `iTunSMPB` 的有效 PCM 帧，并与 AAC 包与解码帧数交叉校验。非变速显示三段中绝对值最大的差，"
+              "容许 1 个输出采样帧舍入。`rate ≠ 1` 的时长豁免，目标帧差仅供核对。其他指标沿用云端的浮点解码，"
+              "该解码去掉 AAC 预滚，保留文件的编码尾补齐。",
               "- 噼啪为短脉冲候选，目标 0。逐通道差分至少 0.018 FS 并达 12 ms 邻域差分 RMS 的 9 倍，"
               "排除中心 0.5 ms 并要求尖峰集中，3 ms 内合并。原声爆破音、刻意失真和 AAC 编码也可能触发，详情记录候选时间点。",
               "- 高频占比按各声道 Welch 功率求和，4–20 kHz（受奈奎斯特上限限制）占 20 Hz–20 kHz 的比例，三段取均值。"
               "HNR 用 Praat 自相关在合并声道上计算，先取每段有效帧中位数，再取三段中位数。两项暂作描述，等同源对手样本到齐再定比较线。"
               "[Praat Harmonicity](https://www.fon.hum.uva.nl/praat/manual/Sound__To_Harmonicity__ac____.html)",
-              "- 可复核证据在 `metrics.json`、`renders.json` 和 `audio/`，含每段逐模型文本、原始数值和实际导出文件。", "",
+              "- `metrics.json` 和 `renders.json` 保留逐模型转录、原始数值和 App 渲染清单。实际导出在 GitHub 对应运行的 `effects52-evidence` 产物。", "",
               "## 竞品取证", "",
               "- Voice Changer Plus 的官网和商店页列出功能，官网引用第三方视频，未找到可单独测量的官方音效文件。"
               "[Arf Software](https://arfsoftware.com/) · [App Store](https://apps.apple.com/us/app/voice-changer-plus/id339440515)",
               "- Voice Changer - Audio Effects（One Pixel Studio）的商店页列出同名音效，未找到可单独测量的官方音效文件。"
               "[App Store](https://apps.apple.com/us/app/voice-changer-audio-effects/id1469967561) · [Google Play](https://play.google.com/store/apps/details?id=studio.onepixel.voicechanger)",
-              "- Voice changer with effects（Baviux）有官方宣传片。命令行取音轨时 YouTube 要求登录验证，"
-              "官网未找到带原声与预设标记的独立音频，无法生成可复核指标。"
-              "[Baviux](https://baviux.com/app/voice-changer-with-effects/) · [官方视频 2024](https://www.youtube.com/watch?v=qyxSauYAUbo) · [官方视频 2025](https://www.youtube.com/watch?v=jH1l_QK3GDA)", ""]
+              "- Voice changer with effects（Baviux）有官方宣传片。Google Play 的 6.95 秒预览文件只有视频轨，"
+              "从 YouTube 静态取完整音轨时平台要求登录验证。未取得可复核的同名音效。"
+              "[Baviux](https://baviux.com/app/voice-changer-with-effects/) · [Google Play 预览文件](https://play-games.googleusercontent.com/vp/mp4/1280x720/qyxSauYAUbo.mp4) · [官方视频 2024](https://www.youtube.com/watch?v=qyxSauYAUbo) · [官方视频 2025](https://www.youtube.com/watch?v=jH1l_QK3GDA)", ""]
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def run(sample_dir, out, names_file, cache):
+    import av
+    from faster_whisper import WhisperModel
+    from huggingface_hub import snapshot_download
+
     samples = read_json(sample_dir / "samples.json")
     renders = read_json(out / "renders.json")
     names = read_json(names_file)
@@ -346,12 +382,62 @@ def run(sample_dir, out, names_file, cache):
     return all(row["valid"] == 3 for row in effects)
 
 
+def review_timing(out, names_file, headers_file=None):
+    path = out / "metrics.json"
+    results = read_json(path)
+    for source in results["source"].values():
+        source.setdefault("playback_frames", source["frames"])
+        source.setdefault("timing_basis", "decoded PCM")
+    headers = read_json(headers_file) if headers_file else None
+    if headers is None:
+        import av
+    elif set(headers) != {row["file"] for row in results["clips"] if "metrics" in row}:
+        raise ValueError("AAC 文件头清单与渲染清单不一致")
+    grouped = defaultdict(list)
+    for row in results["clips"]:
+        grouped[row["effect"]].append(row)
+        if "metrics" not in row:
+            continue
+        metrics = row["metrics"]
+        if headers is None:
+            export = out / row["file"]
+            if hashlib.sha256(export.read_bytes()).hexdigest() != row["sha256"]:
+                raise ValueError(f"AAC 校验失败：{row['file']}")
+            with av.open(str(export)) as container:
+                timing = playback_timing(container.streams.audio[0], container.metadata, metrics["decoded_frames"])
+        else:
+            header = headers[row["file"]]
+            if header["container_frames"] != metrics.get("container_frames", metrics.get("declared_frames")):
+                raise ValueError(f"AAC 容器帧数复核失败：{row['file']}")
+            timing = checked_aac_timing(header["aac_priming_frames"], header["aac_padding_frames"],
+                                        header["playback_frames"], header["container_frames"], metrics["decoded_frames"])
+        metrics.update(timing)
+        compare(row, results["source"][row["sample"]])
+    effects = []
+    for old in results["effects"]:
+        preset = old["preset"]
+        rows = grouped[preset["id"]]
+        new = aggregate(preset, rows)
+        new["advice"] = tuning(new, rows)
+        effects.append(new)
+    results["effects"] = effects
+    results["timing_review"] = "AAC iTunSMPB verified against container and original decode frames"
+    path.write_text(json.dumps(results, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    write_report(out / "report.md", results, read_json(names_file))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--samples", type=Path, required=True)
+    parser.add_argument("--samples", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--names", type=Path, required=True)
-    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--cache", type=Path)
+    parser.add_argument("--review-timing", action="store_true", help="recheck gapless AAC timing in an existing result")
+    parser.add_argument("--timing-headers", type=Path, help="verified AAC headers from the original artifact")
     args = parser.parse_args()
-    if not run(args.samples, args.out, args.names, args.cache):
+    if args.review_timing:
+        review_timing(args.out, args.names, args.timing_headers)
+    elif args.samples is None or args.cache is None:
+        parser.error("--samples and --cache are required when measuring exports")
+    elif not run(args.samples, args.out, args.names, args.cache):
         raise SystemExit("有组合未完成渲染或测量，已保留报告和错误证据")

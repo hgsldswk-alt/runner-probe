@@ -51,6 +51,7 @@ jobs:
             shasum -a 256 -c source.sha256
             swiftc -O -target "$(uname -m)-apple-macosx15.0" src/*.swift -o "$RUNNER_TEMP/effects52"
             cp source.sha256 out/source.sha256
+            cp effect_names.json out/effect_names.json
           } 2>&1 | tee out/prepare.log
       - name: Render each preset using App export code
         run: |
