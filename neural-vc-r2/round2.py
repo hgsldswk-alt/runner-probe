@@ -60,7 +60,10 @@ class KNN:
         return matched.reshape(-1).cpu().numpy(), self.rate
 
     def to(self, device):
-        self.network.weighting = self.network.weighting.to(device)
+        if device == "mps":
+            self.network.weighting = self.network.weighting.to(device=device, dtype=torch.float32)
+        else:
+            self.network.weighting = self.network.weighting.to(device)
         self.network.to(device)
         self.network.device = torch.device(device)
         self.device = device
@@ -258,6 +261,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dsp")
     parser.add_argument("--skip-coreml", action="store_true")
+    parser.add_argument("--deployment-only", action="store_true")
     args = parser.parse_args()
     out, cache = args.out, args.cache
     out.mkdir(parents=True, exist_ok=True)
@@ -296,6 +300,24 @@ def main():
         snapshot()
 
     snapshot()
+    if args.deployment_only:
+        try:
+            status["coreml"] = coreml_probe(OpenVoice(cache, "cpu"), sources[0], targets[0], out, cache)
+        except Exception as e:
+            failure("coreml", e)
+        snapshot()
+        if mps:
+            try:
+                model = KNN(cache)
+                status["models"]["knn"] = describe_model(model)
+                times = pairs_for(model, "knn", "mps", sources, targets, sounds, ledger, strict=True)
+                status["models"]["knn"]["enrollment_seconds"] = {"mps": times}
+            except Exception as e:
+                failure("knn_mps", e)
+        snapshot()
+        if status["errors"] or not mps:
+            raise SystemExit("端侧补测含未完成项，已保存逐项诊断。")
+        return
     for key, constructor in (
         ("openvoice", lambda: OpenVoice(cache, "cpu")),
         ("knn", lambda: KNN(cache)),
