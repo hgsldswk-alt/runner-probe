@@ -257,7 +257,12 @@ func render(_ x: [Float], cents: Float, gains: [Float], rate: Float = 1, lowpass
 }
 
 func distance(_ a: [Float], _ b: [Float]) -> Float {
-    sqrt(zip(a, b).map { ($0 - $1) * ($0 - $1) }.reduce(0, +) / Float(max(1, a.count)))
+    var squared: Float = 0
+    for (left, right) in zip(a, b) {
+        let delta = left - right
+        squared += delta * delta
+    }
+    return sqrt(squared / Float(max(1, a.count)))
 }
 
 func readFixture(_ name: String) throws -> [Float] {
