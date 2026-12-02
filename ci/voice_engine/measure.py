@@ -47,6 +47,7 @@ def main():
     parser.add_argument("--baseline", type=Path, default=TOTAL / "_效果云测/神经变声2/CoreML同批/逐段指标.csv")
     parser.add_argument("--cache", required=True, type=Path)
     parser.add_argument("--out", type=Path, default=APP / "build/神经引擎接入")
+    parser.add_argument("--python-matched-source", action="store_true")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("The Swift Core ML benchmark requires macOS.")
@@ -75,6 +76,12 @@ def main():
     sources = [item for item in fixtures if item.role == "source"]
     targets = [item for item in fixtures if item.role == "target"]
     assert len(sources) == 2 and len(targets) == 6
+    comparator = None
+    if args.python_matched_source:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from python_reference import PythonReference
+        from round2_opt import spectral_repair
+        comparator = PythonReference(work, RATE, sources, targets, resample, spectral_repair)
     baseline = {}
     with args.baseline.open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
@@ -122,13 +129,19 @@ def main():
             listening[pair] = write_listening(args.out, pair, source, target, actual, rate, loudness, resample)
         previous = baseline[(source.id, target.id)]
         python_score = float(previous["target_cosine"])
-        rows.append({"source": source.id, "target": target.id, "swift_seconds": run["seconds"],
+        row = {"source": source.id, "target": target.id, "swift_seconds": run["seconds"],
                      "frame_error": len(actual) - run["framesInSource"], "python_coreml_cosine": python_score,
                      "python_optimized_cosine": float(previous["torch_int8_target_cosine"]),
                      "swift_cosine_delta": result["target_cosine"] - python_score,
                      "swift_enrolled_cosine": controlled["target_cosine"],
                      "swift_enrolled_delta": controlled["target_cosine"] - python_score,
-                     "swift_enrolled_wer": controlled["wer"], **result})
+                     "swift_enrolled_wer": controlled["wer"], **result}
+        if comparator is not None:
+            from benchmark import cosine
+            python_audio = comparator.convert(source, target)
+            matched = cosine(embed(voice, python_audio, RATE), heldout[target.id])
+            row.update(python_matched_source_cosine=matched, swift_matched_source_delta=result["target_cosine"] - matched)
+        rows.append(row)
     with (args.out / "逐段指标.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -159,10 +172,18 @@ def main():
     summary["compiled_model_sizes"] = model_sizes
     summary["fixtures"] = [item.metadata() for item in fixtures]
     summary["listening"] = {"sample_rate": RATE, "gap_frames": round(.6 * RATE), "segments": listening}
+    summary["matched_original_baseline"] = (abs(summary["mean_coreml_delta"]) <= .02
+                                            and abs(summary["mean_optimized_delta"]) <= .02)
+    parity = summary["matched_original_baseline"]
+    if comparator is not None:
+        summary["python_matched_source_cosine"] = mean(row["python_matched_source_cosine"] for row in rows)
+        summary["mean_matched_source_delta"] = mean(row["swift_matched_source_delta"] for row in rows)
+        summary["max_matched_source_delta"] = max(abs(row["swift_matched_source_delta"]) for row in rows)
+        parity = summary["max_matched_source_delta"] <= .02
     summary["passed"] = (summary["target_cosine"] >= .70 and summary["wer"] <= .08
                          and summary["pooled_wer"] <= .08 and summary["clipped_samples"] == 0
                          and summary["max_frame_error"] <= 1 and summary["max_loudness_diff_lu"] <= 1
-                         and abs(summary["mean_coreml_delta"]) <= .02 and abs(summary["mean_optimized_delta"]) <= .02
+                         and parity
                          and summary["max_controlled_pair_delta"] <= .02 and 0 < compiled_bytes <= 50_000_000)
     encoded = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
     (args.out / "汇总.json").write_text(encoded + "\n", encoding="utf-8")

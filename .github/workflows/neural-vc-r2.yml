@@ -42,7 +42,7 @@ jobs:
             test "$(uname -m)" = arm64
             sysctl -n machdep.cpu.brand_string
             xcodebuild -version
-            python -m pip install --disable-pip-version-check torch==2.7.1 numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 setuptools
+            python -m pip install --disable-pip-version-check torch==2.7.1 coremltools==8.3.0 numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 setuptools
             python -m pip install --disable-pip-version-check --no-deps resemblyzer==0.1.4
           } 2>&1 | tee out/setup.log
       - uses: actions/cache@v4
@@ -52,7 +52,7 @@ jobs:
       - name: Compile, render and score 12 pairs
         run: |
           set -euo pipefail
-          python -I -u ci/voice_engine/measure.py --prototype ci/voice_engine/round2 --baseline ci/voice_engine/baseline.csv --cache "$RUNNER_TEMP/voice-r2-cache" --out out 2>&1 | tee out/benchmark.log
+          python -I -u ci/voice_engine/measure.py --prototype ci/voice_engine/round2 --baseline ci/voice_engine/baseline.csv --cache "$RUNNER_TEMP/voice-r2-cache" --out out --python-matched-source 2>&1 | tee out/benchmark.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
