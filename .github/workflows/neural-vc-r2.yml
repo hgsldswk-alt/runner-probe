@@ -10,6 +10,10 @@ on:
         type: choice
         options: [macos-15, macos-26, ubuntu-24.04]
         default: macos-15
+      phase:
+        type: choice
+        options: [compare, deployment]
+        default: compare
 permissions:
   contents: read
 jobs:
@@ -55,12 +59,18 @@ jobs:
           path: ${{ runner.temp }}/voice-r2-cache/test-clean.tar.gz
           key: neural-vc-librispeech-test-clean-32fa31d-v1
       - name: Convert and score the same clips
+        env:
+          PHASE: ${{ inputs.phase }}
         run: |
           set -euo pipefail
           flags=(--skip-coreml)
           if [[ "$RUNNER_OS" == macOS ]]; then
-            swiftc -O -target arm64-apple-macosx15.0 dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/swift_compile.log
-            flags=(--dsp "$RUNNER_TEMP/voice-dsp-v6")
+            if [[ "$PHASE" == deployment ]]; then
+              flags=(--deployment-only)
+            else
+              swiftc -O -target arm64-apple-macosx15.0 dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/swift_compile.log
+              flags=(--dsp "$RUNNER_TEMP/voice-dsp-v6")
+            fi
           fi
           python -u round2.py --cache "$RUNNER_TEMP/voice-r2-cache" --out out "${flags[@]}" 2>&1 | tee out/benchmark.log
       - uses: actions/upload-artifact@v4
