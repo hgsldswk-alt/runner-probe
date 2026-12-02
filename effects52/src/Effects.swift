@@ -159,7 +159,8 @@ enum Effect: String, CaseIterable, Codable, Identifiable, Sendable {
         case .cat: return Sound(pitch: 570, rate: 0.96, low: 400, high: 6900, wobble: 155, wobbleHz: 1.3)
         case .dog: return Sound(pitch: -260, rate: 1.22, grit: 37, distortion: .growl, high: 4750, tremolo: 0.32, tremoloHz: 5.5)
         case .bird: return Sound(pitch: 435, rate: 1.14, delay: 12, interval: 0.038, low: 365, wobble: 49, wobbleHz: 6.6)
-        case .bee: return Sound(pitch: 275, grit: 42, distortion: .fan, delay: 15, interval: 0.012, low: 370, high: 4800, tremolo: 0.51, tremoloHz: 12)
+        case .bee: return Sound(pitch: 275, grit: 25, distortion: .electronic, delay: 15, interval: 0.012,
+                                low: 370, high: 5800, tremolo: 0.51, tremoloHz: 12)
         case .duck: return Sound(pitch: 325, rate: 0.91, grit: 35, distortion: .growl, low: 700, high: 3050)
         case .mouse: return Sound(pitch: 450, rate: 1.25, low: 320, high: 11_500)
         case .stadium: return Sound(room: 24, hall: .hall, delay: 8, interval: 0.27, feedback: 12, low: 170, high: 7000)
