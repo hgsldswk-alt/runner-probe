@@ -1,8 +1,9 @@
 """第二轮固定录音、文本和独立于登记片段的目标评估音。"""
 
 from dataclasses import dataclass
+from hashlib import sha256
 import io
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import tarfile
 
 import numpy as np
@@ -13,7 +14,7 @@ from benchmark import Clip, DATASET, fetch, resample
 
 CREMA = "1658cd342dff90010aa843eaeebd53610a08b1dc"
 OCEAN = "613968e3b0b789fc33936fb5eba1973176ba7d11"
-RAIN_URL = "https://upload.wikimedia.org/wikipedia/commons/3/3d/Rain.ogg"
+RAIN_SHA256 = "c34d12243125c28f09426c076019f8321b602347a8564c38be771cb997c1a152"
 IDS = {
     "61": ("source_m", "成人男声（源）"),
     "121": ("source_f", "成人女声（源）"),
@@ -87,7 +88,10 @@ def load_librispeech(cache):
                       "dataset_speaker": sid, "sex": sex,
                       "reference_chapter": ref.chapter, "heldout_chapter": heldout.chapter}
         if label == "noisy_f":
-            rain, rain_rate = sf.read(fetch(RAIN_URL, cache / "rain.ogg"), dtype="float32", always_2d=True)
+            rain_bytes = Path(__file__).with_name("rain.ogg").read_bytes()
+            if sha256(rain_bytes).hexdigest() != RAIN_SHA256:
+                raise ValueError("Rain.ogg SHA-256 与公有领域原件不匹配")
+            rain, rain_rate = sf.read(io.BytesIO(rain_bytes), dtype="float32", always_2d=True)
             noise = resample(rain.mean(axis=1), rain_rate, ref.rate)
             noise = np.resize(noise - noise.mean(), ref.audio.size)
             snr = 10
@@ -96,7 +100,7 @@ def load_librispeech(cache):
             mixed *= min(1., .95 / max(1e-8, np.max(np.abs(mixed))))
             ref = Clip(ref.id, ref.chapter, mixed.astype(np.float32), ref.rate)
             provenance.update({"reference_snr_db": snr, "noise_credit": "Rain.ogg / ジダネ",
-                               "noise_license": "公有领域",
+                               "noise_license": "公有领域", "noise_sha256": RAIN_SHA256,
                                "noise_url": "https://commons.wikimedia.org/wiki/File:Rain.ogg"})
         raw_seconds = duration(heldout)
         if source:
