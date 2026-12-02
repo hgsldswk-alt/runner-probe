@@ -255,6 +255,46 @@ def output_pairs(out, sound, ledger, sources, targets, encoder, asr):
             writer.writerows(csv_rows)
 
 
+def measure_coreml_batch(baseline, sources, targets, ledger, out, cache):
+    import coremltools as ct
+
+    metadata = coreml_probe(baseline, sources[0], targets[0], out, cache, bundle=False)
+    tree = cache / "coreml"
+    options = {"compute_units": ct.ComputeUnit.CPU_AND_GPU}
+    ref = ct.models.MLModel(str(tree / "Reference.mlpackage"), **options)
+    converter = ct.models.MLModel(str(tree / "Converter.mlpackage"), **options)
+    encoder = VoiceEncoder(device="cpu")
+    asr = WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=3, download_root=str(cache / "whisper"))
+    items = sources + targets
+    embeddings = {item.id: embed(encoder, item.heldout.audio, item.heldout.rate) for item in items}
+    profiles = {}
+    length = 10 * baseline.rate
+    for item in items:
+        samples = resample(item.ref.audio, item.ref.rate, baseline.rate)
+        fixed = np.pad(samples[:length], (0, max(0, length - len(samples))))
+        spec = baseline.spec(fixed, baseline.rate).numpy()
+        profiles[item.id] = ref.predict({"spectrogram": spec})["output"]
+    for source in sources:
+        for target in targets:
+            torch.manual_seed(SEED)
+            start = perf_counter()
+            source_spec = baseline.spec(source.heldout.audio, source.heldout.rate)
+            noise = torch.randn(1, baseline.network.enc_q.out_channels, source_spec.shape[-1])
+            value = converter.predict({"spectrogram": source_spec.numpy(), "noise": noise.numpy(),
+                                       "source_embedding": profiles[source.id],
+                                       "target_embedding": profiles[target.id]})["output"][0, 0]
+            audio = spectral_repair(value, baseline.rate, target.ref, source.heldout)
+            seconds = perf_counter() - start
+            label = f"{source.id}_to_{target.id}"
+            source_lufs = loudness(resample(source.heldout.audio, source.heldout.rate, RATE), RATE)
+            ledger[label]["metrics"]["coreml_int8"] = audio_metrics(
+                audio, baseline.rate, source, embeddings[target.id], embeddings[source.id], encoder, asr, source_lufs)
+            ledger[label]["times"]["coreml_int8"] = {"cpu_and_gpu": seconds}
+            (out / f"coreml_{label}.wav").write_bytes(wav_bytes(audio, baseline.rate))
+            print(f"Core ML {label} {seconds:.3f}s", flush=True)
+    return metadata
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, required=True)
@@ -262,6 +302,7 @@ def main():
     parser.add_argument("--dsp")
     parser.add_argument("--skip-coreml", action="store_true")
     parser.add_argument("--deployment-only", action="store_true")
+    parser.add_argument("--coreml-quality-only", action="store_true")
     args = parser.parse_args()
     out, cache = args.out, args.cache
     out.mkdir(parents=True, exist_ok=True)
@@ -300,6 +341,15 @@ def main():
         snapshot()
 
     snapshot()
+    if args.coreml_quality_only:
+        try:
+            status["coreml"] = measure_coreml_batch(
+                OpenVoice(cache, "cpu"), sources, targets, ledger, out, cache)
+        except Exception as e:
+            failure("coreml_quality", e)
+            raise
+        snapshot()
+        return
     if args.deployment_only:
         try:
             status["coreml"] = coreml_probe(OpenVoice(cache, "cpu"), sources[0], targets[0], out, cache)
