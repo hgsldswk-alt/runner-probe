@@ -1,0 +1,55 @@
+name: neural-vc-r2
+run-name: neural-vc-r2 ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: neural-vc-r2
+    env:
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '90'
+      OMP_NUM_THREADS: '3'
+      OPENBLAS_NUM_THREADS: '3'
+      PYTORCH_ENABLE_MPS_FALLBACK: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: arm64
+      - name: Install benchmark dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          {
+            sw_vers
+            test "$(uname -m)" = arm64
+            sysctl -n machdep.cpu.brand_string
+            python -m pip install --disable-pip-version-check torch==2.7.1 torchaudio==2.7.1 numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 einops==0.8.1 pyworld==0.3.5 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 coremltools==8.3.0 setuptools
+            python -m pip install --disable-pip-version-check --no-deps resemblyzer==0.1.4
+          } 2>&1 | tee out/setup.log
+      - name: Convert and score the same clips
+        run: |
+          set -euo pipefail
+          swiftc -O dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6"
+          python -u round2.py --cache "$RUNNER_TEMP/voice-r2-cache" --out out --dsp "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/benchmark.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neural-vc-r2-evidence
+          path: neural-vc-r2/out/
+          compression-level: 0
+          retention-days: 14
