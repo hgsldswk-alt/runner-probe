@@ -256,7 +256,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--dsp", required=True)
+    parser.add_argument("--dsp")
+    parser.add_argument("--skip-coreml", action="store_true")
     args = parser.parse_args()
     out, cache = args.out, args.cache
     out.mkdir(parents=True, exist_ok=True)
@@ -272,9 +273,13 @@ def main():
               for s in sources for t in targets}
     sounds = {key: {} for key in ledger}
     mps = torch.backends.mps.is_available()
-    status = {"environment": {"os": platform.platform(), "architecture": platform.machine(),
-                              "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"],
-                                                             text=True).strip(),
+    cpu = platform.processor()
+    if platform.system() == "Darwin":
+        cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+    elif Path("/proc/cpuinfo").is_file():
+        cpu = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                    if line.startswith("model name")), cpu)
+    status = {"environment": {"os": platform.platform(), "architecture": platform.machine(), "cpu": cpu,
                               "torch": torch.__version__, "torch_threads": 3,
                               "mps_built": torch.backends.mps.is_built(), "mps_available": mps,
                               "mps_cpu_fallback": False, "whisper": "Systran/faster-whisper-tiny, CPU int8, en beam=5"},
@@ -313,6 +318,8 @@ def main():
 
     for source in sources:
         for target in targets:
+            if not args.dsp:
+                continue
             label = f"{source.id}_to_{target.id}"
             try:
                 a, rate, seconds, lowpass = dsp_pair(args.dsp, source, target, cache)
@@ -326,12 +333,16 @@ def main():
     recognizer = WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=3, download_root=str(cache / "whisper"))
     output_pairs(out, sounds, ledger, sources, targets, scorer, recognizer)
     snapshot()
-    try:
-        status["coreml"] = coreml_probe(OpenVoice(cache, "cpu"), sources[0], targets[0], out, cache)
-    except Exception as e:
-        failure("coreml", e)
-    snapshot()
-    if any(set(row["metrics"]) != {"source", *ORDER, "dsp"} for row in ledger.values()):
+    if not args.skip_coreml:
+        try:
+            status["coreml"] = coreml_probe(OpenVoice(cache, "cpu"), sources[0], targets[0], out, cache)
+        except Exception as e:
+            failure("coreml", e)
+        snapshot()
+    expected = {"source", *ORDER}
+    if args.dsp:
+        expected.add("dsp")
+    if any(set(row["metrics"]) != expected for row in ledger.values()):
         raise SystemExit("至少一个 CPU 对比缺结果，请检查 results.json 中的具体错误。")
 
 
