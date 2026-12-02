@@ -502,7 +502,7 @@ enum AudioDSP {
                                2 * ((a - 1) - (a + 1) * c), (a + 1) - (a - 1) * c - k)
             let angle = 2 * Double.pi * min(38, rate * 0.45) / rate
             let cosAngle = cos(angle)
-            let alpha = sin(angle) / 1.0
+            let alpha = sin(angle)
             let b = (1 + cosAngle) / 2
             let highPass = Biquad(b, -2 * b, b, 1 + alpha, -2 * cosAngle, 1 - alpha)
             let count = Int(format.channelCount)

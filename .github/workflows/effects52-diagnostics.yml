@@ -1,6 +1,11 @@
 name: effects52-diagnostics
 on:
   workflow_dispatch:
+    inputs:
+      round:
+        type: choice
+        options: ['1', '2']
+        default: '1'
 permissions:
   contents: read
   actions: read
@@ -17,6 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
+        if: inputs.round == '1'
         with:
           ref: 648d821b96c5c4a18b5eb77cb3fb993497ff1484
           path: baseline
@@ -37,16 +43,34 @@ jobs:
             pyloudnorm==0.1.1 praat-parselmouth==0.4.6 faster-whisper==1.2.1 \
             ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3
       - name: Render diagnostic variants
+        env:
+          ROUND: ${{ inputs.round }}
         run: |
           set -euo pipefail
           mkdir -p diagnostics-out/audio
           cp effects52/effects52_metrics.py effects52-diagnostics/
-          for tree in baseline/effects52 effects52; do
+          if [ "$ROUND" = 1 ]; then
+            trees=(baseline/effects52 effects52)
+          else
+            trees=(effects52)
+            cp effects52-diagnostics/candidates2.swift effects52-diagnostics/main.swift
+          fi
+          for tree in "${trees[@]}"; do
             swiftc -O -target "$(uname -m)-apple-macosx15.0" \
               $(find "$tree/src" -name '*.swift' ! -name main.swift) effects52-diagnostics/main.swift \
               -o "$RUNNER_TEMP/diag"
             "$RUNNER_TEMP/diag" baseline-evidence/samples diagnostics-out/audio "${tree%%/*}" | tee -a diagnostics-out/render.log
           done
+      - name: Run original audio XCTest assertions on macOS
+        if: inputs.round == '2'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p effects52-diagnostics/Checks/Sources/VoiceChanger
+          for source in effects52/src/*.swift; do
+            [ "${source##*/}" = main.swift ] || cp "$source" effects52-diagnostics/Checks/Sources/VoiceChanger/
+          done
+          swift test --package-path effects52-diagnostics/Checks -c release 2>&1 | tee diagnostics-out/xctest.log
       - name: Score diagnostic variants
         run: |
           set -euo pipefail
