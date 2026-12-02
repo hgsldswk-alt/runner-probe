@@ -2,11 +2,6 @@ name: neural-vc-swift
 on:
   push:
     branches: [voice-engine-swift-20261203]
-    paths:
-      - .github/workflows/neural-vc-swift.yml
-      - ci/voice_engine/**
-      - Shared/**
-      - VoiceEngineResources/**
 permissions:
   contents: read
 jobs:
