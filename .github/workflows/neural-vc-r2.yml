@@ -8,7 +8,7 @@ on:
         type: string
       runner:
         type: choice
-        options: [macos-15, ubuntu-24.04]
+        options: [macos-15, macos-26, ubuntu-24.04]
         default: macos-15
 permissions:
   contents: read
@@ -64,5 +64,5 @@ jobs:
         with:
           name: neural-vc-r2-evidence
           path: neural-vc-r2/out/
-          compression-level: 0
+          compression-level: 6
           retention-days: 14
