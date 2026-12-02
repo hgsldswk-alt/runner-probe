@@ -12,7 +12,7 @@ on:
         default: macos-15
       phase:
         type: choice
-        options: [compare, deployment]
+        options: [compare, deployment, coreml-quality]
         default: compare
 permissions:
   contents: read
@@ -67,6 +67,8 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then
             if [[ "$PHASE" == deployment ]]; then
               flags=(--deployment-only)
+            elif [[ "$PHASE" == coreml-quality ]]; then
+              flags=(--coreml-quality-only)
             else
               swiftc -O -target arm64-apple-macosx15.0 dsp_v6.swift -o "$RUNNER_TEMP/voice-dsp-v6" 2>&1 | tee out/swift_compile.log
               flags=(--dsp "$RUNNER_TEMP/voice-dsp-v6")
