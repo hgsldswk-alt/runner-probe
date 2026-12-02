@@ -156,7 +156,7 @@ enum AudioDSP {
     static let sampleRate = 44_100.0
     static let block: AVAudioFrameCount = 4096
     private static let maxGain = pow(10, Double(Sound.maximumBoostDB) / 20)
-    private static let peakLimit: Double = pow(10.0, -1.0 / 20)
+    private static let peakLimit: Float = pow(10.0, -1.15 / 20)
 
     static func render(_ input: URL, into output: URL, settings: Settings,
                        progress: @Sendable (Double) -> Void = { _ in }) throws -> Double {
@@ -175,11 +175,13 @@ enum AudioDSP {
             let gain = peak > 0.89 ? 0.89 / peak : 1
             try VoiceMatch.write(processed.map { $0 * gain }, to: pcm)
             progress(0.65)
-            return try render(pcm, into: output, sound: Sound()) { progress(0.65 + $0 * 0.35) }
+            return try render(pcm, into: output, sound: Sound(), loudnessReference: input) {
+                progress(0.65 + $0 * 0.35)
+            }
         }
         if settings.sound.reversed {
             try MediaIO.reverse(input, to: pcm)
-            return try render(pcm, into: output, sound: settings.sound, progress: progress)
+            return try render(pcm, into: output, sound: settings.sound, loudnessReference: input, progress: progress)
         }
         return try render(input, into: output, sound: settings.sound, progress: progress)
     }
@@ -187,6 +189,13 @@ enum AudioDSP {
     static func render(
         _ input: URL, into output: URL, sound: Sound,
         progress: @Sendable (Double) -> Void = { _ in }
+    ) throws -> Double {
+        try render(input, into: output, sound: sound, loudnessReference: input, progress: progress)
+    }
+
+    private static func render(
+        _ input: URL, into output: URL, sound: Sound, loudnessReference: URL,
+        progress: @Sendable (Double) -> Void
     ) throws -> Double {
         let source = try openPCM(input)
         let format = source.processingFormat
@@ -214,21 +223,25 @@ enum AudioDSP {
             try? FileManager.default.removeItem(at: encoded)
         }
 
-        let original = try self.measure(source)
+        let reference = input == loudnessReference ? source : try openPCM(loudnessReference)
+        let original = try measureLoudness(reference)
         source.framePosition = 0
         let rendered = try self.renderPCM(source, into: scratch, sound: sound, target: target) {
             progress(0.08 + $0 * 0.62)
         }
-        let gain = rendered.rms > 0 ? Float(min(self.maxGain, original.rms / rendered.rms)) : 1
+        var gain: Float = 1
+        if let original, let rendered {
+            gain = Float(min(maxGain, pow(10, (original - rendered) / 20)))
+        }
         let pcm = try openPCM(scratch)
         var ceiling = Float(pow(10.0, -2.0 / 20))
-        var peak = 0.0
+        var peak: Float = 0
         for attempt in 0..<3 {
             pcm.framePosition = 0
             try self.encode(pcm, into: encoded, gain: gain, ceiling: ceiling) {
                 if attempt == 0 { progress(0.70 + $0 * 0.25) }
             }
-            peak = Double(try self.measure(openPCM(encoded)).peak)
+            peak = try measureTruePeak(openPCM(encoded))
             if peak <= self.peakLimit {
                 try Task.checkCancellation()
                 let files = FileManager.default
@@ -246,16 +259,18 @@ enum AudioDSP {
                 progress(1)
                 return duration
             }
-            ceiling *= Float(self.peakLimit / peak) * 0.94
+            let reduction = peakLimit / peak * 0.98
+            gain *= reduction
+            ceiling *= reduction
         }
-        throw AudioOperationFailure("AudioDSP AAC peak verification",
-                                    "decoded peak=\(peak), limit=\(peakLimit), attempts=3")
+        throw AudioOperationFailure("AudioDSP AAC true peak verification",
+                                    "decoded true peak=\(peak), limit=\(peakLimit), attempts=3")
     }
 
     private static func renderPCM(
         _ source: AVAudioFile, into output: URL, sound: Sound, target: Int64,
         progress: (Double) -> Void
-    ) throws -> Levels {
+    ) throws -> Double? {
         let format = source.processingFormat
         let graph = try AudioGraph(format: format, effectSampleRate: sampleRate)
         graph.apply(sound)
@@ -280,7 +295,7 @@ enum AudioDSP {
         graph.player.play()
         let edge = max(1, min(target / 2, Int64(outFormat.sampleRate * 0.012)))
         let renderBlock = sound.isModulated ? min(256, Int64(buffer.frameCapacity)) : Int64(buffer.frameCapacity)
-        var levels = Levels()
+        var meter = LoudnessMeter(outFormat)
         var written: Int64 = 0
         var stalls = 0
         while written < target {
@@ -295,7 +310,7 @@ enum AudioDSP {
             case .success:
                 if buffer.frameLength > 0 {
                     fadeEdges(buffer, at: written, length: target, edge: edge)
-                    try levels.add(buffer)
+                    try meter.add(buffer)
                     try writePCM(buffer, to: file)
                     written += Int64(buffer.frameLength)
                     stalls = 0
@@ -314,7 +329,7 @@ enum AudioDSP {
             }
             progress(Double(written) / Double(target))
         }
-        return levels
+        return meter.integrated
     }
 
     private static func encode(
@@ -417,46 +432,178 @@ enum AudioDSP {
         }
     }
 
-    private static func measure(_ file: AVAudioFile) throws -> Levels {
+    private static func measureLoudness(_ file: AVAudioFile) throws -> Double? {
         let length = file.length
         guard length > 0 else {
             throw AudioOperationFailure("AVAudioFile.length", "file=\(file.url.lastPathComponent), frames=\(length)")
         }
         let buffer = try makeBuffer(file.processingFormat, capacity: block)
-        var levels = Levels()
+        var meter = LoudnessMeter(file.processingFormat)
         while file.framePosition < length {
             try Task.checkCancellation()
             try readPCM(file, into: buffer, until: length)
-            try levels.add(buffer)
+            try meter.add(buffer)
         }
-        return levels
+        return meter.integrated
     }
 
-    private struct Levels {
-        private var energy = 0.0
-        private var count = 0
-        private(set) var peak: Float = 0
-        var rms: Double { sqrt(energy / Double(max(1, count))) }
+    private struct LoudnessMeter {
+        private struct Biquad {
+            let b0, b1, b2, a1, a2: Double
+            private var z1 = 0.0
+            private var z2 = 0.0
+
+            init(_ b0: Double, _ b1: Double, _ b2: Double, _ a0: Double, _ a1: Double, _ a2: Double) {
+                self.b0 = b0 / a0
+                self.b1 = b1 / a0
+                self.b2 = b2 / a0
+                self.a1 = a1 / a0
+                self.a2 = a2 / a0
+            }
+
+            mutating func apply(_ sample: Double) -> Double {
+                let value = b0 * sample + z1
+                z1 = b1 * sample - a1 * value + z2
+                z2 = b2 * sample - a2 * value
+                return value
+            }
+        }
+
+        private struct Channel {
+            var shelf: Biquad
+            var highPass: Biquad
+            let weight: Double
+
+            mutating func energy(_ sample: Float) -> Double {
+                let value = highPass.apply(shelf.apply(Double(sample)))
+                return weight * value * value
+            }
+        }
+
+        private let hop: Int
+        private var channels: [Channel]
+        private var bins = [Double](repeating: 0, count: 4)
+        private var slot = 0
+        private var framesInHop = 0
+        private var filled = 0
+        private var blocks: [Double] = []
+
+        init(_ format: AVAudioFormat) {
+            let rate = format.sampleRate
+            hop = max(1, Int((rate * 0.1).rounded()))
+            let shelfAngle = 2 * Double.pi * min(1500, rate * 0.45) / rate
+            let c = cos(shelfAngle)
+            let a = pow(10.0, 4.0 / 40)
+            let k = sqrt(2 * a) * sin(shelfAngle)
+            let shelf = Biquad(a * ((a + 1) + (a - 1) * c + k),
+                               -2 * a * ((a - 1) + (a + 1) * c),
+                               a * ((a + 1) + (a - 1) * c - k),
+                               (a + 1) - (a - 1) * c + k,
+                               2 * ((a - 1) - (a + 1) * c), (a + 1) - (a - 1) * c - k)
+            let angle = 2 * Double.pi * min(38, rate * 0.45) / rate
+            let cosAngle = cos(angle)
+            let alpha = sin(angle) / 1.0
+            let b = (1 + cosAngle) / 2
+            let highPass = Biquad(b, -2 * b, b, 1 + alpha, -2 * cosAngle, 1 - alpha)
+            let count = Int(format.channelCount)
+            let weights: [Double]
+            switch count {
+            case 4: weights = [1, 1, 1.41, 1.41]
+            case 5: weights = [1, 1, 1, 1.41, 1.41]
+            case 6: weights = [1, 1, 1, 0, 1.41, 1.41]
+            default: weights = Array(repeating: 1, count: count)
+            }
+            channels = weights.map { Channel(shelf: shelf, highPass: highPass, weight: $0) }
+        }
+
+        var integrated: Double? {
+            let shortFrames = filled * hop + framesInHop
+            let energies = blocks.isEmpty && shortFrames > 0 ? [bins.reduce(0, +) / Double(shortFrames)] : blocks
+            let absoluteGate = pow(10.0, (-70.0 + 0.691) / 10)
+            let audible = energies.filter { $0 >= absoluteGate }
+            guard !audible.isEmpty else { return nil }
+            let relativeGate = audible.reduce(0, +) / Double(audible.count) / 10
+            let gated = audible.filter { $0 > relativeGate }
+            return -0.691 + 10 * log10(gated.reduce(0, +) / Double(gated.count))
+        }
 
         mutating func add(_ buffer: AVAudioPCMBuffer) throws {
             guard let samples = buffer.floatChannelData else {
                 throw AudioOperationFailure("AVAudioPCMBuffer.floatChannelData", "format=\(buffer.format)")
             }
-            let frames = Int(buffer.frameLength)
-            for channel in 0..<Int(buffer.format.channelCount) {
-                var squares: Float = 0
-                var channelPeak: Float = 0
-                vDSP_svesq(samples[channel], 1, &squares, vDSP_Length(frames))
-                vDSP_maxmgv(samples[channel], 1, &channelPeak, vDSP_Length(frames))
-                guard squares.isFinite, channelPeak.isFinite else {
-                    throw AudioOperationFailure("AudioDSP level measurement",
-                                                "nonfinite samples, format=\(buffer.format), channel=\(channel), frames=\(frames)")
+            for frame in 0..<Int(buffer.frameLength) {
+                var energy = 0.0
+                for channel in channels.indices {
+                    energy += channels[channel].energy(samples[channel][frame])
                 }
-                energy += Double(squares)
-                count += frames
-                peak = max(peak, channelPeak)
+                guard energy.isFinite else {
+                    throw AudioOperationFailure("AudioDSP loudness measurement", "nonfinite PCM, format=\(buffer.format)")
+                }
+                bins[slot] += energy
+                framesInHop += 1
+                if framesInHop == hop {
+                    filled = min(bins.count, filled + 1)
+                    if filled == bins.count {
+                        blocks.append(bins.reduce(0, +) / Double(hop * bins.count))
+                    }
+                    framesInHop = 0
+                    slot = (slot + 1) % bins.count
+                    bins[slot] = 0
+                }
             }
         }
+    }
+
+    private static let truePeakPhases: [[Float]] = {
+        let first: [Float] = [0.001708984375, 0.010986328125, -0.0196533203125, 0.033203125,
+                              -0.0594482421875, 0.1373291015625, 0.97216796875, -0.102294921875,
+                              0.047607421875, -0.026611328125, 0.014892578125, -0.00830078125]
+        let second: [Float] = [-0.0291748046875, 0.029296875, -0.0517578125, 0.089111328125,
+                               -0.16650390625, 0.465087890625, 0.77978515625, -0.2003173828125,
+                               0.1015625, -0.0582275390625, 0.0330810546875, -0.0189208984375]
+        return [first, second, Array(second.reversed()), Array(first.reversed())]
+    }()
+
+    private static func measureTruePeak(_ file: AVAudioFile) throws -> Float {
+        let length = file.length
+        let buffer = try makeBuffer(file.processingFormat, capacity: block)
+        guard length > 0, let samples = buffer.floatChannelData else {
+            throw AudioOperationFailure("AudioDSP true peak measurement", "empty or unreadable AAC")
+        }
+        let overlap = truePeakPhases[0].count - 1
+        let channels = Int(buffer.format.channelCount)
+        var history = Array(repeating: [Float](repeating: 0, count: overlap), count: channels)
+        var window = [Float](repeating: 0, count: Int(block) + 2 * overlap)
+        var filtered = [Float](repeating: 0, count: Int(block) + overlap)
+        var peak: Float = 0
+        while file.framePosition < length {
+            try Task.checkCancellation()
+            try readPCM(file, into: buffer, until: length)
+            let frames = Int(buffer.frameLength)
+            let padding = file.framePosition >= length ? overlap : 0
+            for channel in 0..<channels {
+                var samplePeak: Float = 0
+                vDSP_maxmgv(samples[channel], 1, &samplePeak, vDSP_Length(frames))
+                peak = max(peak, samplePeak)
+                for i in 0..<overlap { window[i] = history[channel][i] }
+                window.withUnsafeMutableBufferPointer { window in
+                    window.baseAddress!.advanced(by: overlap).update(from: samples[channel], count: frames)
+                }
+                for i in 0..<overlap { history[channel][i] = window[frames + i] }
+                for i in 0..<padding { window[overlap + frames + i] = 0 }
+                for phase in truePeakPhases {
+                    let count = vDSP_Length(frames + padding)
+                    vDSP_conv(window, 1, phase, 1, &filtered, 1, count, vDSP_Length(phase.count))
+                    var phasePeak: Float = 0
+                    vDSP_maxmgv(filtered, 1, &phasePeak, count)
+                    peak = max(peak, phasePeak)
+                }
+            }
+        }
+        guard peak.isFinite else {
+            throw AudioOperationFailure("AudioDSP true peak measurement", "nonfinite decoded peak")
+        }
+        return peak
     }
 
     private static func fadeEdges(_ buffer: AVAudioPCMBuffer, at written: Int64, length: Int64, edge: Int64) {
