@@ -9,6 +9,7 @@ import math
 from pathlib import Path, PurePosixPath
 import platform
 import shutil
+import subprocess
 import sys
 import tarfile
 from time import perf_counter, sleep
@@ -29,7 +30,8 @@ GAP_SECONDS = 0.6
 DATASET = "https://www.openslr.org/resources/12/test-clean.tar.gz"
 OPENVOICE_REV = "74a1d147b17a8c3092dd5430504bd83ef6c7eb23"
 OPENVOICE_WEIGHTS_REV = "f36e7edfe1684461a8343844af60babc2efbb727"
-KNN_REV = "c616845c4e309e24d5927f15adbdf277a3d65358"
+AMPHION_REV = "26f6883110181f1dbfe95c70a7c7dbaf4de5f42a"
+FACODEC_WEIGHTS_REV = "314afc3ea1455ba881a0e484ef9408b6cb996736"
 
 
 def fetch(url, path, digest=None, algorithm="sha256"):
@@ -197,33 +199,54 @@ class OpenVoice:
         return wav[0, 0].float().cpu().numpy(), self.rate
 
 
-class KnnVC:
-    name = "kNN-VC (WavLM-Large + HiFi-GAN)"
-    license = "MIT (kNN-VC; 依赖和权重发布见上游)"
+class FACodec:
+    name = "Amphion FACodec V2"
+    license = "Apache-2.0"
     device = "cpu"
+    rate = 16000
 
     def __init__(self, cache):
-        source = source_tree(cache, "bshall", "knn-vc", KNN_REV)
-        torch.hub.set_dir(str(cache / "knn-hub"))
-        # 固定到上游源码版本。本地 hub 不执行 GitHub 的动态仓库解析。
-        self.network = torch.hub.load(str(source), "knn_vc", source="local", device=self.device, progress=False)
-        self.rate = self.network.sr
-        self.model_files = [cache / "knn-hub" / "checkpoints" / file
-                            for file in ("WavLM-Large.pt", "prematch_g_02500000.pt")]
-        self.parameters = sum(parameter.numel() for parameter in self.network.parameters())
+        source = source_tree(cache, "open-mmlab", "Amphion", AMPHION_REV)
+        subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                        "einops==0.8.1", "pyworld==0.3.5"], check=True)
+        sys.path.insert(0, str(source))
+        from models.codec.ns3_codec import FACodecDecoderV2, FACodecEncoderV2
+
+        base = f"https://huggingface.co/Amphion/naturalspeech3_facodec/resolve/{FACODEC_WEIGHTS_REV}"
+        files = {
+            "ns3_facodec_encoder_v2.bin": "26636b05867f02f8da3690efb8c36f82909f0a8801ccc4bfdc73cdecf5f9c470",
+            "ns3_facodec_decoder_v2.bin": "e6a38d81916affae40a72f5517f39ebadeec4fefea67b074f21d4ec3a0156e3a",
+        }
+        self.model_files = [fetch(f"{base}/{name}", cache / "facodec-v2" / name, digest)
+                            for name, digest in files.items()]
+        self.encoder = FACodecEncoderV2(ngf=32, up_ratios=[2, 4, 5, 5], out_channels=256)
+        self.decoder = FACodecDecoderV2(in_channels=256, upsample_initial_channel=1024, ngf=32,
+                                         up_ratios=[5, 5, 4, 2], vq_dim=256, use_gr_x_timbre=True,
+                                         use_gr_residual_f0=True, use_gr_residual_phone=True)
+        for module, weights in zip((self.encoder, self.decoder), self.model_files):
+            module.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True), strict=True)
+            module.eval()
+        self.parameters = sum(parameter.numel() for module in (self.encoder, self.decoder)
+                              for parameter in module.parameters())
+
+    def encode(self, clip):
+        wav = torch.from_numpy(resample(clip.audio, clip.rate, self.rate))[None, None, :]
+        encoded = self.encoder(wav)
+        prosody = self.encoder.get_prosody_feature(wav)
+        _, codes, _, _, timbre = self.decoder(encoded, prosody, eval_vq=False, vq=True)
+        return codes, timbre
 
     @torch.inference_mode()
     def prepare(self, speaker):
         if speaker.role == "source":
             return None
-        wav = torch.from_numpy(resample(speaker.ref.audio, speaker.ref.rate, self.rate))
-        return self.network.get_features(wav, vad_trigger_level=7)
+        return self.encode(speaker.ref)[1]
 
     @torch.inference_mode()
     def convert(self, source, source_ref, target_ref):
-        wav = torch.from_numpy(resample(source.audio, source.rate, self.rate))
-        query = self.network.get_features(wav)
-        return self.network.match(query, target_ref, tgt_loudness_db=None).float().numpy(), self.rate
+        codes, _ = self.encode(source)
+        latents = self.decoder.vq2emb(codes, use_residual=False)
+        return self.decoder.inference(latents, target_ref)[0, 0].float().numpy(), self.rate
 
 
 def acoustics(clip):
@@ -360,7 +383,7 @@ def report(output, speakers, model, rows, wavs, enrollment, failures, warmup_sec
                   "[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · "
                   "[OpenVoice](https://github.com/myshell-ai/OpenVoice) · "
                   "[Resemblyzer](https://github.com/resemble-ai/Resemblyzer) · "
-                  "[kNN-VC](https://github.com/bshall/knn-vc)", ""])
+                  "[FACodec V2](https://huggingface.co/Amphion/naturalspeech3_facodec)", ""])
     if failures:
         lines.extend(["尝试失败及降级记录", "", *(f"- {entry}" for entry in failures), ""])
     for name, audio in wavs.items():
@@ -374,7 +397,7 @@ def main():
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "mps", "auto"), default="cpu")
-    parser.add_argument("--model", choices=("auto", "openvoice", "knn-vc"), default="auto")
+    parser.add_argument("--model", choices=("auto", "openvoice", "facodec"), default="auto")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(3)
@@ -389,8 +412,8 @@ def main():
         elif args.device == "mps":
             failures.append("本机 MPS 不可用，改用 CPU。")
         attempts.append((OpenVoice, "cpu"))
-    if args.model in ("auto", "knn-vc"):
-        attempts.append((KnnVC, "cpu"))
+    if args.model in ("auto", "facodec"):
+        attempts.append((FACodec, "cpu"))
     for implementation, device in attempts:
         try:
             start = perf_counter()
