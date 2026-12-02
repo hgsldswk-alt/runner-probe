@@ -77,12 +77,15 @@ def load_librispeech(cache):
         duration = lambda clip: len(clip.audio) / clip.rate
         heldout = min((clip for clip in samples if duration(clip) <= 10),
                       key=lambda clip: abs(duration(clip) - (10 if source else 8)))
-        ref = min((clip for clip in samples if clip.chapter != heldout.chapter),
-                  key=lambda clip: abs(duration(clip) - 9))
+        references = [clip for clip in samples if clip.chapter != heldout.chapter]
+        if not references:
+            references = [clip for clip in samples if clip.id != heldout.id]
+        ref = min(references, key=lambda clip: abs(duration(clip) - 9))
         sex, reader = metadata[sid]
         provenance = {"dataset": "LibriSpeech test-clean", "license": "CC BY 4.0",
                       "dataset_url": "https://www.openslr.org/12", "reader_credit": reader,
-                      "dataset_speaker": sid, "sex": sex}
+                      "dataset_speaker": sid, "sex": sex,
+                      "reference_chapter": ref.chapter, "heldout_chapter": heldout.chapter}
         if label == "noisy_f":
             rain, rain_rate = sf.read(fetch(RAIN_URL, cache / "rain.ogg"), dtype="float32", always_2d=True)
             noise = resample(rain.mean(axis=1), rain_rate, ref.rate)
