@@ -4,7 +4,7 @@ on:
     inputs:
       round:
         type: choice
-        options: ['1', '2']
+        options: ['1', '2', '3']
         default: '1'
 permissions:
   contents: read
@@ -51,9 +51,12 @@ jobs:
           cp effects52/effects52_metrics.py effects52-diagnostics/
           if [ "$ROUND" = 1 ]; then
             trees=(baseline/effects52 effects52)
-          else
+          elif [ "$ROUND" = 2 ]; then
             trees=(effects52)
             cp effects52-diagnostics/candidates2.swift effects52-diagnostics/main.swift
+          else
+            trees=(effects52)
+            cp effects52-diagnostics/bees.swift effects52-diagnostics/main.swift
           fi
           for tree in "${trees[@]}"; do
             swiftc -O -target "$(uname -m)-apple-macosx15.0" \
