@@ -1,0 +1,197 @@
+"""Run the five Core ML graphs on the frozen 12-pair corpus, using macOS."""
+
+import argparse
+import gc
+from hashlib import sha256
+import json
+from pathlib import Path
+import platform
+from statistics import mean
+import sys
+from time import perf_counter
+
+import coremltools as ct
+import numpy as np
+import torch
+
+from export import FlowCondition, FlowVelocity, SplitHeadAttention, export
+from onnx_bridge import load_encoder, register_mil_ops
+from vocoder import Vocoder, fold_weight_norm
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = ROOT / 'build/_similarity_work'
+WEIGHTS = WORK / 'round2_models/CosyVoice3'
+
+
+class Runner:
+    def __init__(self, root, bits, modules):
+        self.root = root
+        self.bits = bits
+        self.modules = modules
+        self.resident = {}
+        self.sizes = {}
+
+    def predict(self, graph, tensors):
+        shape = '_'.join('x'.join(str(size) for size in value.shape) for value in tensors.values())
+        path = self.root / shape / f'{graph}.mlpackage'
+        if graph not in self.resident or self.resident[graph][0] != path:
+            self.resident.pop(graph, None)
+            gc.collect()
+            module, outputs = self.modules[graph]
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                export(module, tensors, outputs, path, self.bits)
+            model = ct.models.MLModel(str(path), compute_units=ct.ComputeUnit.CPU_AND_GPU)
+            self.resident[graph] = path, model
+            size = sum(file.stat().st_size for file in path.rglob('*') if file.is_file())
+            self.sizes[graph] = max(size, self.sizes.get(graph, 0))
+        return self.resident[graph][1].predict({key: tensor.numpy() for key, tensor in tensors.items()})
+
+
+class EncoderSession:
+    """Keep the original resampling and feature extraction around Core ML encoders."""
+
+    def __init__(self, original, runner, graph, inputs, output):
+        self.original_names = original.get_inputs()
+        self.runner = runner
+        self.graph = graph
+        self.inputs = inputs
+        self.output = output
+
+    def get_inputs(self):
+        return self.original_names
+
+    def run(self, _, feeds):
+        tensors = {key: torch.from_numpy(feeds[value.name])
+                   for key, value in zip(self.inputs, self.original_names, strict=True)}
+        return [self.runner.predict(self.graph, tensors)[self.output]]
+
+
+def build_chain(root, bits):
+    import cosy_test
+
+    reference, _ = cosy_test.build(WEIGHTS)
+    contents = [cell.cell_contents for cell in reference.__closure__]
+    original = next(value for value in contents if hasattr(value, 'flow') and hasattr(value, 'hift'))
+    frontend = next(value for value in contents if hasattr(value, 'frontend_vc'))
+    flow = original.flow
+    hift = original.hift
+    hift.f0_predictor.float()
+    fold_weight_norm(hift)
+    for block in flow.decoder.estimator.transformer_blocks:
+        block.attn.processor = SplitHeadAttention()
+    modules = {'Condition': (FlowCondition(flow), ['context', 'projection']),
+               'Velocity': (FlowVelocity(flow), ['velocity']),
+               'Waveform': (Vocoder(hift), ['samples']),
+               'Speaker': (load_encoder(WEIGHTS / 'campplus.onnx'), ['embedding']),
+               'SpeechCodes': (load_encoder(WEIGHTS / 'speech_tokenizer_v3.onnx'), ['tokens'])}
+    runner = Runner(root, bits, modules)
+    frontend.campplus_session = EncoderSession(frontend.campplus_session, runner, 'Speaker',
+                                               ('features',), 'embedding')
+    frontend.speech_tokenizer_session = EncoderSession(frontend.speech_tokenizer_session, runner, 'SpeechCodes',
+                                                       ('features', 'length'), 'tokens')
+    sources, targets = {}, {}
+    timing = 1 - torch.cos(torch.linspace(0, 1, 11) * 0.5 * torch.pi)
+
+    def convert(source, target):
+        if source not in sources:
+            sources[source] = frontend._extract_speech_token(str(source))[0]
+        if target not in targets:
+            targets[target] = (frontend._extract_speech_token(str(target))[0],
+                               frontend._extract_speech_feat(str(target))[0],
+                               frontend._extract_spk_embedding(str(target)))
+        code, context, speaker = targets[target]
+        features = runner.predict('Condition', {'tokens': torch.cat((code, sources[source]), dim=1), 'speaker': speaker})
+        mu = torch.from_numpy(features['context'])
+        projected = torch.from_numpy(features['projection'])
+        prompt = torch.zeros_like(mu)
+        length = context.shape[1]
+        prompt[:, :, :length] = context.transpose(1, 2)
+        x = flow.decoder.rand_noise[:, :, :mu.shape[2]]
+        for start, end in zip(timing[:-1], timing[1:], strict=True):
+            velocity = runner.predict('Velocity', {'x': x, 'mu': mu, 'prompt': prompt,
+                                                   'speaker': projected, 'time': start.reshape(1)})
+            x = x + (end - start) * torch.from_numpy(velocity['velocity'])
+        mel = x[:, :, length:].contiguous()
+        waveform = runner.predict('Waveform', {'mel': mel,
+                                  'noise': hift.m_source.l_sin_gen.sine_waves[:, :mel.shape[2] * 480]})
+        return waveform['samples'].ravel(), 24_000
+
+    return convert, runner
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bits', type=int, choices=(2, 4, 6, 8))
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--fixture-digest', help='SHA-256 of the frozen fixture metadata for a clean cloud checkout')
+    args = parser.parse_args()
+    if platform.system() != 'Darwin':
+        parser.error('Core ML inference requires macOS')
+    legacy = ROOT / 'build/神经引擎接入'
+    round2 = legacy / 'runner-probe/ci/voice_engine/round2'
+    if not round2.is_dir():
+        round2 = ROOT / 'ci/voice_engine/round2'
+    sys.path[:0] = [str(round2), str(WORK / 'round2_models')]
+    from round2 import RATE, VoiceEncoder, WhisperModel, audio_metrics, embed, loudness, resample, select_fixtures
+    from round2_opt import align_loudness
+    import soundfile as sf
+
+    torch.set_num_threads(3)
+    register_mil_ops()
+    cache = WORK / 'cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    fixtures = select_fixtures(cache)
+    inventory = [item.metadata() for item in fixtures]
+    if args.fixture_digest:
+        actual = sha256(json.dumps(inventory, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+        matches = actual == args.fixture_digest
+    else:
+        baseline = json.loads((legacy / '汇总.json').read_text(encoding='utf-8'))
+        matches = inventory == baseline['fixtures']
+    if not matches:
+        raise ValueError('Frozen fixture inventory differs')
+    voice = VoiceEncoder(device='cpu')
+    whisper = WhisperModel(str(cache / 'whisper-tiny'), device='cpu', compute_type='int8', cpu_threads=3)
+    embedding = {item.id: embed(voice, item.heldout.audio, item.heldout.rate) for item in fixtures}
+    sources = [item for item in fixtures if item.role == 'source']
+    targets = [item for item in fixtures if item.role == 'target']
+    mode = f'q{args.bits}' if args.bits else 'unquantized'
+    output = args.out / mode
+    output.mkdir(parents=True, exist_ok=True)
+    convert, runner = build_chain(output / 'graphs', args.bits)
+    inputs = WORK / 'round2_models/inputs'
+    inputs.mkdir(parents=True, exist_ok=True)
+    frames = int(RATE * 10)
+    for item in fixtures:
+        clip = item.heldout if item.role == 'source' else item.ref
+        suffix = '' if item.role == 'source' else '_10'
+        sf.write(inputs / f'{item.id}{suffix}.wav', resample(clip.audio, clip.rate, RATE), RATE, subtype='FLOAT')
+    rows = []
+    with torch.no_grad():
+        for source in sources:
+            original = loudness(resample(source.heldout.audio, source.heldout.rate, RATE), RATE)
+            for target in targets:
+                start = perf_counter()
+                audio, rate = convert(inputs / f'{source.id}.wav', inputs / f'{target.id}_10.wav')
+                elapsed = perf_counter() - start
+                if not np.isfinite(audio).all():
+                    raise ValueError(f'Non-finite output for {source.id} to {target.id}')
+                audio = resample(audio, rate, RATE)
+                audio = np.pad(audio[:frames], (0, max(0, frames - len(audio))))
+                metrics = audio_metrics(align_loudness(audio, RATE, original), RATE, source,
+                                        embedding[target.id], embedding[source.id], voice, whisper, original)
+                row = {'pair': f'{source.id}_to_{target.id}', 'seconds_including_first_load': elapsed, **metrics}
+                rows.append(row)
+                print(json.dumps(row), flush=True)
+                (output / 'pairs.json').write_text(json.dumps(rows, indent=2), encoding='utf-8')
+    summary = {'platform': platform.platform(), 'pairs': len(rows),
+               'target_cosine': mean(row['target_cosine'] for row in rows),
+               'wer': sum(row['wer_errors'] for row in rows) / sum(row['truth_words'] for row in rows),
+               'largest_fixed_shape_package_bytes_by_graph': runner.sizes}
+    (output / 'summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    main()
