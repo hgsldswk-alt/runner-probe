@@ -1,0 +1,78 @@
+name: StudioVoice Core ML quality
+run-name: StudioVoice Core ML ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [2, 4, 6, 8]
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      OMP_NUM_THREADS: '3'
+      OPENBLAS_NUM_THREADS: '3'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: arm64
+      - name: Set up audio scoring and Core ML export
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          {
+            sw_vers
+            test "$(uname -m)" = arm64
+            xcodebuild -version
+            python -m pip install torch==2.7.1 torchaudio==2.7.1 torchvision==0.22.1 coremltools==8.3.0 numpy==1.26.4 scipy==1.13.1 librosa==0.10.2.post1 soundfile==0.13.1 webrtcvad-wheels==2.0.14 praat-parselmouth==0.4.6 pyloudnorm==0.1.1 faster-whisper==1.2.1 ctranslate2==4.6.0 av==15.1.0 huggingface-hub==0.35.3 setuptools==80.9.0 onnx==1.17.0 onnxruntime==1.21.1 onnx2torch==1.5.15 openai-whisper==20250625 HyperPyYAML==1.2.3 omegaconf==2.3.0 torchdiffeq==0.2.5 diffusers==0.29.0 x-transformers==2.2.11 inflect==7.3.1 transformers==4.46.3 conformer==0.3.2
+            python -m pip install --no-deps resemblyzer==0.1.4
+          } 2>&1 | tee out/setup.log
+      - name: Verify pinned sources and model files
+        run: |
+          set -euo pipefail
+          models=build/_similarity_work/round2_models
+          mkdir -p "$models/CosyVoice-main" "$models/Matcha-TTS"
+          curl --retry 3 -fsSL https://codeload.github.com/FunAudioLLM/CosyVoice/tar.gz/074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc | tar -xz -C "$models/CosyVoice-main" --strip-components=1
+          curl --retry 3 -fsSL https://codeload.github.com/shivammehta25/Matcha-TTS/tar.gz/dd9105b34bf2be2230f4aa1e4769fb586a3c824e | tar -xz -C "$models/Matcha-TTS" --strip-components=1
+          python -u "$models/download.py" CosyVoice3 2>&1 | tee out/download.log
+          python - <<'PY' 2>&1 | tee out/hashes.log
+          import hashlib, json
+          from pathlib import Path
+          from huggingface_hub import snapshot_download
+          work = Path('build/_similarity_work')
+          source = work / 'round2_models'
+          for name, expected in json.loads((source / 'CosyVoice3_weights.json').read_text()).items():
+              if 'sha256' not in expected:
+                  continue
+              with (source / 'CosyVoice3' / name).open('rb') as stream:
+                  assert hashlib.file_digest(stream, 'sha256').hexdigest() == expected['sha256'], name
+              print(name)
+          snapshot_download('Systran/faster-whisper-tiny', revision='d90ca5fe260221311c53c58e660288d3deb8d356',
+                            local_dir=work / 'cache/whisper-tiny')
+          PY
+      - name: Render and score the 12 pairs
+        env:
+          BITS: ${{ matrix.bits }}
+        run: |
+          set -euo pipefail
+          python -u tools/cosyvoice_convert/apple_measure.py --bits "$BITS" --out out --fixture-digest "$(cat tools/cosyvoice_convert/runner-fixtures.sha256)" 2>&1 | tee out/score.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-voice-q${{ matrix.bits }}
+          retention-days: 7
+          path: |
+            out/*.log
+            out/q*/*.json

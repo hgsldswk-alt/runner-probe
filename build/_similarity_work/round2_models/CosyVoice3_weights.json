@@ -1,0 +1,24 @@
+{
+  "flow": {
+    "parameters": 332257088
+  },
+  "HiFT": {
+    "parameters": 20779887
+  },
+  "campplus.onnx": {
+    "bytes": 28303423,
+    "sha256": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73"
+  },
+  "flow.pt": {
+    "bytes": 1329116148,
+    "sha256": "a6fab32a7825e5b0bc855ddd948f8db9370b0a786fbc249caa4595e95b608e4b"
+  },
+  "hift.pt": {
+    "bytes": 83202622,
+    "sha256": "b279d7641eb97ae55b3b540cfba4f953c26492a2df758328a89a4d007ab87a65"
+  },
+  "speech_tokenizer_v3.onnx": {
+    "bytes": 969451503,
+    "sha256": "23236a74175dbdda47afc66dbadd5bcb41303c467a57c261cb8539ad9db9208d"
+  }
+}
